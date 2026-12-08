@@ -1,0 +1,4 @@
+# 仅自测用（服务镜像不需要）：tests/selftest.py 的 HTTP/像素比对依赖
+requests==2.32.3
+Pillow==11.3.0
+PyYAML==6.0.2

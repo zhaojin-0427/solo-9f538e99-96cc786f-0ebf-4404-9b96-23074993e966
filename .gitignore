@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+data/
+.selftest-data/
+samples/
+selftest_result.json
+/tmp/
+*.log

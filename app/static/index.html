@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APNG 选帧台 · 旧字幕机待机图导出</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark">APNG</span>
+    <div>
+      <h1>APNG 选帧台</h1>
+      <p class="subtitle">上传 APNG 片头 → 按混合/处置规则还原播放画面 → 来回选帧 → 下载含透明度的整幅 PNG 待机图</p>
+    </div>
+  </div>
+  <div class="topbar-meta">
+    <span class="chip" id="health-chip">服务检测中…</span>
+    <a class="chip chip-link" href="/api/jobs" target="_blank" rel="noopener">任务列表 API</a>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- 上传区 -->
+  <section class="card upload-card" id="upload-card">
+    <h2>1. 上传 APNG 片头</h2>
+    <div class="dropzone" id="dropzone" tabindex="0" role="button"
+         aria-label="选择或拖拽 APNG 文件到此处">
+      <input type="file" id="file-input" accept=".apng,.png,image/apng,image/png" hidden>
+      <div class="dz-icon">🎬</div>
+      <p class="dz-text">把 <strong>.apng</strong> 拖到这里，或 <button type="button" class="link-btn" id="pick-btn">点击选择文件</button></p>
+      <p class="dz-hint">仅接受非隔行 8 位 RGBA 的 PNG/APNG；支持局部帧、SOURCE/OVER 混合与 NONE/BACKGROUND/PREVIOUS 处置</p>
+      <p class="dz-file" id="selected-name"></p>
+    </div>
+    <div class="upload-row">
+      <button class="btn btn-primary" id="upload-btn" disabled>上传并解析</button>
+      <div class="progress-wrap" id="progress-wrap" hidden>
+        <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+        <span class="progress-text" id="progress-text">上传中… 0%</span>
+      </div>
+    </div>
+    <div class="alert alert-error" id="error-box" hidden>
+      <div class="alert-title">❌ 整片已拒收（服务未中断，可直接换一份再传）</div>
+      <div class="alert-code" id="error-code"></div>
+      <div class="alert-msg" id="error-msg"></div>
+      <div class="alert-hint" id="error-hint"></div>
+    </div>
+    <div class="alert alert-ok" id="success-box" hidden>
+      <div class="alert-title">✅ 解析与还原完成</div>
+      <div id="success-msg"></div>
+    </div>
+    <details class="sample-help">
+      <summary>没有样片？用随附脚本生成好坏样片</summary>
+      <pre>python3 scripts/generate_samples.py --output samples
+# 主样片 samples/good_intro.apng：2048×2048，独立封面 + 120 动画帧
+# 坏样片：bad_signature / bad_crc_fctl / bad_crc_fdat / bad_rect / bad_truncated …</pre>
+    </details>
+  </section>
+
+  <!-- 工作区 -->
+  <section class="workspace" id="workspace" hidden>
+    <div class="card job-meta-card">
+      <div class="job-meta">
+        <div><span class="meta-label">文件</span><span id="meta-filename">—</span></div>
+        <div><span class="meta-label">画布</span><span id="meta-canvas">—</span></div>
+        <div><span class="meta-label">动画帧</span><span id="meta-frames">—</span></div>
+        <div><span class="meta-label">循环次数</span><span id="meta-plays">—</span></div>
+        <div><span class="meta-label">任务 ID</span><code id="meta-jobid">—</code></div>
+      </div>
+    </div>
+
+    <div class="grid-main">
+      <!-- 主预览 -->
+      <div class="card viewer-card">
+        <div class="viewer-head">
+          <h2>2. 选帧预览</h2>
+          <div class="frame-badges" id="frame-badges"></div>
+        </div>
+        <div class="viewer-stage checkerboard" id="viewer-stage">
+          <img id="main-img" alt="当前选中帧的整幅还原画面" draggable="false">
+          <div class="viewer-loading" id="viewer-loading" hidden>加载中…</div>
+        </div>
+        <div class="caption" id="frame-caption">—</div>
+
+        <div class="controls">
+          <button class="btn btn-ghost" id="first-btn" title="第一帧 (Home)">⏮ 首帧</button>
+          <button class="btn btn-ghost" id="prev-btn" title="上一帧 (←)">◀ 上一帧</button>
+          <div class="jump">
+            <input type="number" id="jump-input" min="1" value="1" aria-label="跳转到动画帧号">
+            <span class="jump-total" id="jump-total">/ 120</span>
+            <button class="btn btn-ghost" id="jump-btn">跳转</button>
+          </div>
+          <button class="btn btn-ghost" id="next-btn" title="下一帧 (→)">下一帧 ▶</button>
+          <button class="btn btn-ghost" id="last-btn" title="最后一帧 (End)">末帧 ⏭</button>
+          <button class="btn btn-ghost" id="play-btn" title="按帧延迟自动播放">▶ 播放</button>
+          <span class="spacer"></span>
+          <button class="btn btn-primary btn-download" id="download-btn">⬇ 下载待机图 PNG</button>
+        </div>
+        <p class="download-note" id="download-note">导出的是按 APNG 规则还原后的<strong>整幅 2048×2048 RGBA PNG</strong>（保留透明度），可直接导入旧字幕机。</p>
+      </div>
+
+      <!-- 独立封面 -->
+      <aside class="card cover-card" id="cover-card">
+        <h2>独立封面</h2>
+        <p class="cover-note" id="cover-note">APNG 的 IDAT 默认图（静态看图器显示的封面），不计入动画帧号。</p>
+        <div class="cover-stage checkerboard">
+          <img id="cover-img" alt="独立封面">
+        </div>
+        <div class="cover-meta" id="cover-meta"></div>
+        <button class="btn btn-secondary btn-block" id="cover-download-btn">⬇ 下载封面 PNG</button>
+      </aside>
+    </div>
+
+    <!-- 胶片条 -->
+    <div class="card strip-card">
+      <div class="strip-head">
+        <h2>3. 帧胶片条（点击任意帧来回选择）</h2>
+        <span class="strip-hint">←/→ 方向键切换 · Home/End 首尾 · 缩略图为 320px，预览与下载为整幅原图</span>
+      </div>
+      <div class="filmstrip" id="filmstrip" role="listbox" aria-label="帧列表"></div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span>APNG 选帧台 · Flask + 纯标准库 APNG 还原 · 支持签名/CRC/矩形越界/截断拒收</span>
+  <span id="footer-rss"></span>
+</footer>
+
+<div class="toast" id="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
