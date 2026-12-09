@@ -21,11 +21,12 @@ import hashlib
 import json
 import os
 import struct
+import time
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -79,8 +80,13 @@ class APNGError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# PNG 编码（导出整幅 PNG；每行用 filter 0，zlib 压缩）
+# PNG 编码（导出整幅 PNG；每行用 filter 0，zlib 流式压缩分块写盘）
 # ---------------------------------------------------------------------------
+
+# 单个 IDAT 块承载的压缩字节上限：达到即 flush 成一个 IDAT，
+# 使 4096² 出图时进程内也只保留约 1 MiB 的压缩缓冲，而非整幅 ~64 MiB。
+IDAT_FLUSH_TARGET = 1 << 20
+
 
 def png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     """构造一个带 CRC 的 PNG 块。"""
@@ -92,34 +98,83 @@ def png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     )
 
 
-def encode_rgba_png(width: int, height: int, pixels: bytes | bytearray,
-                    compress_level: int = 6) -> bytes:
-    """把紧凑的 RGBA 行缓冲（width*height*4，无 filter 字节）编码为 PNG 字节。
-
-    每行前加一个 filter=0 字节；整幅滤波数据一次性交给 zlib（避免逐行
-    调用 compress 的数十万次开销）。
-    """
-    stride = width * 4
-    filtered = bytearray(height * (stride + 1))
-    for y in range(height):
-        src = y * stride
-        dst = y * (stride + 1) + 1  # 跳过该行的 filter 字节
-        filtered[dst:dst + stride] = pixels[src:src + stride]
-    compressed = zlib.compress(bytes(filtered), compress_level)
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    out = bytearray(PNG_SIGNATURE)
-    out += png_chunk(b"IHDR", ihdr)
-    out += png_chunk(b"IDAT", compressed)
-    out += png_chunk(b"IEND", b"")
-    return bytes(out)
-
-
 def write_rgba_png(path: Path, width: int, height: int,
                    pixels: bytes | bytearray, compress_level: int = 6) -> int:
-    data = encode_rgba_png(width, height, pixels, compress_level)
-    path.write_bytes(data)
-    return len(data)
+    """逐行流式把 RGBA 画布写成 PNG，返回写入的总字节数。
+
+    内存占用与画布边长无关地保持在“单行像素 + 约 1 MiB IDAT 缓冲”量级：
+    每行只构造 ``filter(0) + 该行像素``（4096 宽时约 16 KiB）交给
+    ``zlib.compressobj``，压缩输出攒到 :data:`IDAT_FLUSH_TARGET` 就落成一个
+    IDAT 块；多个 IDAT 块是合法 PNG，解析端按序拼接即可。
+    """
+    stride = width * 4
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    comp = zlib.compressobj(compress_level)
+    idat = bytearray()
+    written = 0
+
+    def flush_idat(fh) -> None:
+        nonlocal idat, written
+        if idat:
+            chunk = png_chunk(b"IDAT", bytes(idat))
+            fh.write(chunk)
+            written += len(chunk)
+            idat = bytearray()
+
+    with path.open("wb") as fh:
+        sig_ihdr = PNG_SIGNATURE + png_chunk(b"IHDR", ihdr)
+        fh.write(sig_ihdr)
+        written += len(sig_ihdr)
+        for y in range(height):
+            line = b"\x00" + bytes(pixels[y * stride:(y + 1) * stride])
+            data = comp.compress(line)
+            if data:
+                idat += data
+                if len(idat) >= IDAT_FLUSH_TARGET:
+                    flush_idat(fh)
+        tail = comp.flush()
+        if tail:
+            idat += tail
+        flush_idat(fh)
+        iend = png_chunk(b"IEND", b"")
+        fh.write(iend)
+        written += len(iend)
+    return written
+
+
+class ScratchTracker:
+    """统计任务目录内“额外暂存文件”的瞬时/峰值字节数。
+
+    计入：原始上传文件、manifest 写入用的 ``.tmp`` 等纯临时文件。
+    不计入：最终保留的帧 PNG、缩略图与 ``manifest.json``（它们是交付物而非暂存）。
+    每次登记/移除都按文件当前大小重算，峰值单调保留。
+    """
+
+    def __init__(self, *paths: "str | os.PathLike"):
+        self._files: dict[Path, int] = {}
+        self.current = 0
+        self.peak = 0
+        for p in paths:
+            self.note(p)
+
+    def note(self, path: "str | os.PathLike") -> None:
+        self._files[Path(path)] = 0
+        self._recompute()
+
+    def remove(self, path: "str | os.PathLike") -> None:
+        self._files.pop(Path(path), None)
+        self._recompute()
+
+    def _recompute(self) -> None:
+        total = 0
+        for p in list(self._files):
+            try:
+                total += p.stat().st_size
+            except OSError:
+                self._files.pop(p, None)  # 已不存在（如 os.replace 后的 .tmp）
+        self.current = total
+        if total > self.peak:
+            self.peak = total
 
 
 def nearest_thumbnail(canvas: bytearray, width: int, height: int,
@@ -146,13 +201,21 @@ def nearest_thumbnail(canvas: bytearray, width: int, height: int,
 # ---------------------------------------------------------------------------
 
 def unfilter_row_major(raw: bytearray, width: int, height: int, bpp: int = 4) -> None:
-    """就地反滤波。raw 布局为每行 ``1 字节 filter + width*bpp 像素字节``。"""
+    """就地反滤波。raw 布局为每行 ``1 字节 filter + width*bpp 像素字节``。
+
+    关键规则（PNG 规范）：每个帧矩形都是**独立的 PNG 图像**，其首行的
+    “上一行（prior row）”必须按全 0 处理。因此 ``r == 0`` 时绝不访问
+    ``raw`` 中任何前置字节——那可能是本矩形之外的残留或上一帧的像素
+    （上沿串色 bug 的根因）。Sub 只用本行左侧字节，天然安全；
+    Up/Average/Paeth 在首行把 up / up-left 一律当 0。
+    """
     stride = width * bpp + 1
+    row_len = width * bpp
     for r in range(height):
         row_off = r * stride
         filter_type = raw[row_off]
         data_off = row_off + 1
-        row_len = width * bpp
+        first_row = r == 0
 
         if filter_type == 0:  # None
             continue
@@ -165,6 +228,29 @@ def unfilter_row_major(raw: bytearray, width: int, height: int, bpp: int = 4) ->
                 raw[data_off + i] = v
             continue
 
+        if first_row:
+            # 首行不存在 prior row：up / up-left 全为 0，只可能用到左邻。
+            if filter_type == 2:  # Up: Reconstructed(x) = Filt(x) + 0
+                continue  # 滤波字节本身即重建值，无需改写
+            if filter_type == 3:  # Average: ((left + 0) >> 1)
+                for i in range(row_len):
+                    cur = raw[data_off + i]
+                    left = raw[data_off + i - bpp] if i >= bpp else 0
+                    raw[data_off + i] = (cur + (left >> 1)) & 0xFF
+                continue
+            if filter_type == 4:  # Paeth: up=up_left=0 → 预测值恒为 left
+                for i in range(row_len):
+                    cur = raw[data_off + i]
+                    left = raw[data_off + i - bpp] if i >= bpp else 0
+                    raw[data_off + i] = (cur + left) & 0xFF
+                continue
+            raise APNGError(
+                DECODE_ERROR,
+                f"PNG 行滤波器类型非法：第 1 行使用了 filter={filter_type}（只支持 0–4），"
+                "帧数据可能已损坏。",
+            )
+
+        # 非首行：prior row 即本矩形内上一行（r-1），不会跨帧/跨矩形。
         prev_data = (r - 1) * stride + 1
         if filter_type == 2:  # Up
             for i in range(row_len):
@@ -204,31 +290,101 @@ def unfilter_row_major(raw: bytearray, width: int, height: int, bpp: int = 4) ->
         )
 
 
+def unfilter_row_typed(filt_row: bytearray, filter_type: int,
+                       prev_row: bytearray | None, bpp: int = 4) -> bytearray:
+    """按 ``filter_type`` 反滤波单行；首行（prev_row=None）的 up/up-left 取 0。"""
+    n = len(filt_row)
+    first = prev_row is None
+
+    if filter_type == 0:  # None
+        return filt_row
+    if filter_type == 1:  # Sub
+        for i in range(n):
+            if i >= bpp:
+                filt_row[i] = (filt_row[i] + filt_row[i - bpp]) & 0xFF
+        return filt_row
+    if first:
+        if filter_type == 2:  # Up：首行 +0
+            return filt_row
+        if filter_type == 3:  # Average：up=0
+            for i in range(n):
+                left = filt_row[i - bpp] if i >= bpp else 0
+                filt_row[i] = (filt_row[i] + (left >> 1)) & 0xFF
+            return filt_row
+        if filter_type == 4:  # Paeth：up=up_left=0 → 预测恒为 left
+            for i in range(n):
+                left = filt_row[i - bpp] if i >= bpp else 0
+                filt_row[i] = (filt_row[i] + left) & 0xFF
+            return filt_row
+        raise APNGError(
+            DECODE_ERROR,
+            f"PNG 行滤波器类型非法：首行 filter={filter_type}（只支持 0–4），帧数据可能已损坏。",
+        )
+
+    # 非首行：prior 即本矩形内上一重建行
+    if filter_type == 2:  # Up
+        for i in range(n):
+            filt_row[i] = (filt_row[i] + prev_row[i]) & 0xFF
+        return filt_row
+    if filter_type == 3:  # Average
+        for i in range(n):
+            left = filt_row[i - bpp] if i >= bpp else 0
+            filt_row[i] = (filt_row[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+        return filt_row
+    if filter_type == 4:  # Paeth
+        for i in range(n):
+            cur = filt_row[i]
+            left = filt_row[i - bpp] if i >= bpp else 0
+            up = prev_row[i]
+            up_left = prev_row[i - bpp] if i >= bpp else 0
+            p = left + up - up_left
+            pa, pb, pc = abs(p - left), abs(p - up), abs(p - up_left)
+            if pa <= pb and pa <= pc:
+                pred = left
+            elif pb <= pc:
+                pred = up
+            else:
+                pred = up_left
+            filt_row[i] = (cur + pred) & 0xFF
+        return filt_row
+    raise APNGError(
+        DECODE_ERROR,
+        f"PNG 行滤波器类型非法：filter={filter_type}（只支持 0–4），帧数据可能已损坏。",
+    )
+
+
 # ---------------------------------------------------------------------------
 # 画布合成（APNG blend / dispose 规则）
 # ---------------------------------------------------------------------------
 
-def save_region(canvas: bytearray, canvas_w: int, x: int, y: int,
-                w: int, h: int) -> bytearray:
-    """保存画布上帧矩形区域的当前像素（DISPOSE_OP_PREVIOUS 用）。"""
-    saved = bytearray(w * h * 4)
+def spill_region_to_file(canvas: bytearray, canvas_w: int, x: int, y: int,
+                         w: int, h: int, path: Path) -> int:
+    """DISPOSE_PREVIOUS 底图按行落盘（不占大块内存），返回写入字节数。"""
     src_stride = canvas_w * 4
-    dst_stride = w * 4
-    for ry in range(h):
-        s = (y + ry) * src_stride + x * 4
-        d = ry * dst_stride
-        saved[d:d + dst_stride] = canvas[s:s + dst_stride]
-    return saved
+    total = 0
+    with path.open("wb") as fh:
+        for ry in range(h):
+            s = (y + ry) * src_stride + x * 4
+            total += fh.write(canvas[s:s + w * 4])
+    return total
 
 
-def restore_region(canvas: bytearray, canvas_w: int, x: int, y: int,
-                   w: int, h: int, saved: bytes | bytearray) -> None:
+def restore_region_from_file(canvas: bytearray, canvas_w: int, x: int, y: int,
+                             w: int, h: int, path: Path) -> None:
+    """按行从底图暂存文件还原矩形；读完即删，内存只保留单行。"""
     src_stride = canvas_w * 4
-    dst_stride = w * 4
-    for ry in range(h):
-        d = ry * dst_stride
-        s = (y + ry) * src_stride + x * 4
-        canvas[s:s + dst_stride] = saved[d:d + dst_stride]
+    row_bytes = w * 4
+    with path.open("rb") as fh:
+        for ry in range(h):
+            d = (y + ry) * src_stride + x * 4
+            chunk = fh.read(row_bytes)
+            if len(chunk) != row_bytes:
+                raise APNGError(
+                    DECODE_ERROR,
+                    "DISPOSE_PREVIOUS 底图暂存文件读取不完整，无法还原矩形。",
+                )
+            canvas[d:d + row_bytes] = chunk
+    path.unlink(missing_ok=True)
 
 
 def clear_region(canvas: bytearray, canvas_w: int, x: int, y: int,
@@ -241,59 +397,45 @@ def clear_region(canvas: bytearray, canvas_w: int, x: int, y: int,
         canvas[s:s + w * 4] = row
 
 
-def composite_source(canvas: bytearray, canvas_w: int, raw: bytearray,
-                     w: int, h: int, x: int, y: int) -> None:
-    """BLEND_OP_SOURCE：帧矩形像素（含 alpha）直接替换画布对应区域。"""
-    canvas_stride = canvas_w * 4
-    frame_stride = w * 4 + 1
-    for ry in range(h):
-        src = ry * frame_stride + 1
-        dst = (y + ry) * canvas_stride + x * 4
-        canvas[dst:dst + w * 4] = raw[src:src + w * 4]
+def composite_source_row(canvas: bytearray, canvas_w: int, row: bytearray,
+                         w: int, x: int, canvas_y: int) -> None:
+    """BLEND_OP_SOURCE 的单行版本：用一重建行替换画布第 canvas_y 行的矩形段。"""
+    dst = canvas_y * canvas_w * 4 + x * 4
+    canvas[dst:dst + w * 4] = row
 
 
-def composite_over(canvas: bytearray, canvas_w: int, raw: bytearray,
-                   w: int, h: int, x: int, y: int) -> None:
-    """BLEND_OP_OVER：标准 source-over alpha 合成（非预乘）。"""
-    canvas_stride = canvas_w * 4
-    frame_stride = w * 4 + 1
-    for ry in range(h):
-        for rx in range(w):
-            si = ry * frame_stride + 1 + rx * 4
-            sr = raw[si]
-            sg = raw[si + 1]
-            sb = raw[si + 2]
-            sa = raw[si + 3]
-            if sa == 0:
-                continue
-            di = (y + ry) * canvas_stride + (x + rx) * 4
-            if sa == 255:
-                canvas[di:di + 4] = raw[si:si + 4]
-                continue
-            da = canvas[di + 3]
-            if da == 0:
-                # 画布该处全透明：源像素直接落上
-                canvas[di] = sr
-                canvas[di + 1] = sg
-                canvas[di + 2] = sb
-                canvas[di + 3] = sa
-                continue
-            inv_sa = 255 - sa
-            if da == 255:
-                # 画布不透明：结果 alpha 必为 255，颜色为普通加权混合
-                canvas[di] = (sr * sa + canvas[di] * inv_sa) // 255
-                canvas[di + 1] = (sg * sa + canvas[di + 1] * inv_sa) // 255
-                canvas[di + 2] = (sb * sa + canvas[di + 2] * inv_sa) // 255
-                canvas[di + 3] = 255
-                continue
-            out_a = sa + (da * inv_sa) // 255
-            if out_a == 0:
-                canvas[di:di + 4] = b"\x00\x00\x00\x00"
-                continue
-            canvas[di] = (sr * sa + canvas[di] * da * inv_sa // 255) // out_a
-            canvas[di + 1] = (sg * sa + canvas[di + 1] * da * inv_sa // 255) // out_a
-            canvas[di + 2] = (sb * sa + canvas[di + 2] * da * inv_sa // 255) // out_a
-            canvas[di + 3] = out_a
+def composite_over_row(canvas: bytearray, canvas_w: int, row: bytearray,
+                       w: int, x: int, canvas_y: int) -> None:
+    """BLEND_OP_OVER 的单行版本：把一重建行 source-over 到画布对应行段。"""
+    base = canvas_y * canvas_w * 4 + x * 4
+    for rx in range(w):
+        si = rx * 4
+        sr, sg, sb, sa = row[si], row[si + 1], row[si + 2], row[si + 3]
+        if sa == 0:
+            continue
+        di = base + si
+        if sa == 255:
+            canvas[di:di + 4] = row[si:si + 4]
+            continue
+        da = canvas[di + 3]
+        if da == 0:
+            canvas[di], canvas[di + 1], canvas[di + 2], canvas[di + 3] = sr, sg, sb, sa
+            continue
+        inv_sa = 255 - sa
+        if da == 255:
+            canvas[di] = (sr * sa + canvas[di] * inv_sa) // 255
+            canvas[di + 1] = (sg * sa + canvas[di + 1] * inv_sa) // 255
+            canvas[di + 2] = (sb * sa + canvas[di + 2] * inv_sa) // 255
+            canvas[di + 3] = 255
+            continue
+        out_a = sa + (da * inv_sa) // 255
+        if out_a == 0:
+            canvas[di:di + 4] = b"\x00\x00\x00\x00"
+            continue
+        canvas[di] = (sr * sa + canvas[di] * da * inv_sa // 255) // out_a
+        canvas[di + 1] = (sg * sa + canvas[di + 1] * da * inv_sa // 255) // out_a
+        canvas[di + 2] = (sb * sa + canvas[di + 2] * da * inv_sa // 255) // out_a
+        canvas[di + 3] = out_a
 
 
 # ---------------------------------------------------------------------------
@@ -313,9 +455,21 @@ class FrameState:
     dispose_op: int
     blend_op: int
     decompressor: zlib.Decompress = field(default_factory=lambda: zlib.decompressobj())
-    raw: bytearray = field(default_factory=bytearray)
-    saved_region: bytearray | None = None
+    # 流式路径：
+    #   in_compressed —— 已收到但还没喂给 zlib 的压缩字节（fdAT 跨块累积）
+    #   pending       —— 已解压但尚未凑成一整行的字节（恒 < 一行）
+    # 整帧像素从不在内存驻留：解压用 max_length=row_stride 限到“每次至多一行”。
+    in_compressed: bytearray = field(default_factory=bytearray)
+    pending: bytearray = field(default_factory=bytearray)
+    row_stride: int = 0              # 每行字节数（含行首 filter 字节）
+    rows_seen: int = 0
+    prev_recon: bytearray | None = None  # 上一重建行（首行为 None）
+    saved_path: Path | None = None       # DISPOSE_PREVIOUS 底图落盘路径（避免整幅驻留内存）
     data_chunks: int = 0
+    decompressed_total: int = 0     # 已解压字节总数，用于截断/超长校验
+
+    def __post_init__(self) -> None:
+        self.row_stride = self.width * 4 + 1
 
     @property
     def expected_raw_len(self) -> int:
@@ -411,10 +565,18 @@ def process_apng(src_path: str | os.PathLike, job_dir: str | os.PathLike,
     job_dir = Path(job_dir)
     frames_dir = job_dir / "frames"
     thumbs_dir = job_dir / "thumbs"
+    scratch_dir = job_dir / "scratch"
     frames_dir.mkdir(parents=True, exist_ok=True)
     thumbs_dir.mkdir(parents=True, exist_ok=True)
+    scratch_dir.mkdir(parents=True, exist_ok=True)
 
     source_size = src_path.stat().st_size
+    started_at = time.monotonic()
+    # 额外暂存峰值：原始上传 + DISPOSE_PREVIOUS 底图落盘 + manifest 的 .tmp；
+    # 帧 PNG/缩略图/manifest.json 是交付物，不计入（见 ScratchTracker）。
+    scratch = ScratchTracker(src_path)
+    frame_timings: list[float] = []
+    scratch_paths: list[Path] = []  # 已登记的底图暂存文件，收尾统一清理
 
     # ---- 签名 ----------------------------------------------------------------
     with src_path.open("rb") as f:
@@ -436,7 +598,6 @@ def process_apng(src_path: str | os.PathLike, job_dir: str | os.PathLike,
         ac_num_plays = 0
         cover_marker: dict | None = None
         saw_acTL = False
-        saw_idat = False
         saw_iend = False
         last_seq: int | None = None
         cur: FrameState | None = None
@@ -456,30 +617,84 @@ def process_apng(src_path: str | os.PathLike, job_dir: str | os.PathLike,
             last_seq = seq
 
         def feed_frame(block: bytes) -> None:
+            """喂入一帧的压缩字节：限流解压 → 凑行 → 逐行反滤波/合成（流式）。
+
+            任意时刻只保留单行像素与不足一行的残字节，整帧 raw 从不在内存驻留：
+            ``decompress(..., max_length=row_stride)`` 让每次解压至多产出一行，
+            未喂完的压缩字节留在 ``in_compressed``（由 zlib ``unconsumed_tail``
+            回传），下一个数据块或收尾时继续。
+            """
             assert cur is not None
-            try:
-                out = cur.decompressor.decompress(block)
-            except zlib.error as exc:
-                raise APNGError(
-                    DECODE_ERROR,
-                    f"帧（第 {cur.index + 1} 帧，矩形 {cur.width}×{cur.height}）"
-                    f"的 zlib 帧数据解压失败：{exc}。帧数据损坏或被截断，整片拒收。",
-                ) from exc
-            if out:
-                cur.raw.extend(out)
-                if len(cur.raw) > cur.expected_raw_len:
+            cur.data_chunks += 1
+            cur.in_compressed.extend(block)
+            _drain_decompressor(cur)
+
+        def _drain_decompressor(state: FrameState) -> None:
+            """把 in_compressed 尽量喂给 zlib（每次最多解压一行），边解压边合成。"""
+            dec = state.decompressor
+            stride = state.row_stride
+            while state.in_compressed:
+                try:
+                    out = dec.decompress(bytes(state.in_compressed), stride)
+                except zlib.error as exc:
                     raise APNGError(
                         DECODE_ERROR,
-                        f"第 {cur.index + 1} 帧解压出 {len(cur.raw)} 字节，"
-                        f"超过其帧矩形应有的 {cur.expected_raw_len} 字节"
-                        f"（{cur.height}×({cur.width}×4+1)）；帧数据与 fcTL 矩形不符，"
-                        "可能矩形声明错误或数据损坏，整片拒收。",
+                        f"帧（第 {state.index + 1} 帧，矩形 {state.width}×{state.height}）"
+                        f"的 zlib 帧数据解压失败：{exc}。帧数据损坏或被截断，整片拒收。",
+                    ) from exc
+                # 未被消费的压缩字节回灌，等待下次继续
+                tail = dec.unconsumed_tail
+                if tail:
+                    del state.in_compressed[:len(state.in_compressed) - len(tail)]
+                else:
+                    state.in_compressed.clear()
+                if out:
+                    state.decompressed_total += len(out)
+                    if state.decompressed_total > state.expected_raw_len:
+                        raise APNGError(
+                            DECODE_ERROR,
+                            f"第 {state.index + 1} 帧解压出 {state.decompressed_total} 字节，"
+                            f"超过其帧矩形应有的 {state.expected_raw_len} 字节"
+                            f"（{state.height}×({state.width}×4+1)）；帧数据与 fcTL 矩形不符，"
+                            "可能矩形声明错误或数据损坏，整片拒收。",
+                        )
+                    state.pending.extend(out)
+                    _pump_rows(state)
+                else:
+                    break  # 现有输入暂时产不出更多输出，等后续数据块
+
+        def _pump_rows(state: FrameState) -> None:
+            """把 pending 中所有完整行取出，逐行反滤波并合成到画布。"""
+            assert canvas is not None
+            stride = state.row_stride
+            while len(state.pending) >= stride:
+                if state.rows_seen >= state.height:
+                    raise APNGError(
+                        DECODE_ERROR,
+                        f"第 {state.index + 1} 帧的行数超过 fcTL 声明高度 {state.height}，"
+                        "帧数据与矩形不符，整片拒收。",
                     )
-            cur.data_chunks += 1
+                line = bytes(state.pending[:stride])
+                del state.pending[:stride]
+                filter_type = line[0]
+                recon = bytearray(line[1:])  # 当前行滤波字节（width*4，无 filter 字节）
+                # 首行 prev_recon=None：unfilter 内部按 prior 全 0 处理，不读矩形外字节
+                unfilter_row_typed(recon, filter_type, state.prev_recon, bpp=4)
+                canvas_y = state.y + state.rows_seen
+                if state.blend_op == 0:
+                    composite_source_row(canvas, canvas_w, recon,
+                                         state.width, state.x, canvas_y)
+                else:
+                    composite_over_row(canvas, canvas_w, recon,
+                                       state.width, state.x, canvas_y)
+                state.prev_recon = recon
+                state.rows_seen += 1
 
         def finalize_frame(state: FrameState) -> dict:
-            """完成一帧：解压收尾 → 反滤波 → 合成 → 导出 PNG → 应用处置。"""
+            """完成一帧：解压收尾 → 抽干剩余行 → 校验行数 → 导出 PNG → 应用处置。"""
+            # 先把剩余压缩输入按“每次一行”抽干，再取 zlib 收尾字节
             try:
+                _drain_decompressor(state)
                 tail = state.decompressor.flush()
             except zlib.error as exc:
                 raise APNGError(
@@ -488,49 +703,58 @@ def process_apng(src_path: str | os.PathLike, job_dir: str | os.PathLike,
                     "通常意味着帧数据被截断或 CRC 之外的内容损坏，整片拒收。",
                 ) from exc
             if tail:
-                state.raw.extend(tail)
+                state.decompressed_total += len(tail)
+                if state.decompressed_total > state.expected_raw_len:
+                    raise APNGError(
+                        DECODE_ERROR,
+                        f"第 {state.index + 1} 帧解压字节数 {state.decompressed_total} "
+                        f"超过应有 {state.expected_raw_len}，帧数据与矩形不符，整片拒收。",
+                    )
+                state.pending.extend(tail)
+                _pump_rows(state)
+            if state.in_compressed:
+                raise APNGError(
+                    DECODE_ERROR,
+                    f"第 {state.index + 1} 帧 zlib 流结束后仍有 {len(state.in_compressed)} "
+                    "字节压缩数据未被消费，帧数据与 fcTL 矩形不符，整片拒收。",
+                )
 
             expected = state.expected_raw_len
-            if len(state.raw) != expected:
+            if state.decompressed_total != expected or state.pending:
                 raise APNGError(
                     TRUNCATED,
                     f"第 {state.index + 1} 帧像素数据长度不符：反压缩后为 "
-                    f"{len(state.raw)} 字节，按 fcTL 矩形 {state.width}×{state.height}、"
-                    "8 位 RGBA 加每行 1 字节滤波标记应为 "
-                    f"{expected} 字节；文件在帧数据中途截断或帧块缺失，整片拒收。",
-                    detail={"actual": len(state.raw), "expected": expected},
+                    f"{state.decompressed_total} 字节（残留 {len(state.pending)} 字节），"
+                    f"按 fcTL 矩形 {state.width}×{state.height}、8 位 RGBA 加每行 1 字节"
+                    f"滤波标记应为 {expected} 字节；文件在帧数据中途截断或帧块缺失，整片拒收。",
+                    detail={"actual": state.decompressed_total, "expected": expected},
                 )
-
-            unfilter_row_major(state.raw, state.width, state.height, bpp=4)
+            if state.rows_seen != state.height:
+                raise APNGError(
+                    TRUNCATED,
+                    f"第 {state.index + 1} 帧只还原出 {state.rows_seen} 行，"
+                    f"fcTL 声明高度为 {state.height} 行；帧数据被截断，整片拒收。",
+                    detail={"rows": state.rows_seen, "expected_rows": state.height},
+                )
 
             assert canvas is not None
-            # DISPOSE_OP_PREVIOUS：先保存本帧渲染前的矩形区域
-            if state.dispose_op == 2:
-                state.saved_region = save_region(
-                    canvas, canvas_w, state.x, state.y, state.width, state.height
-                )
-
-            if state.blend_op == 0:
-                composite_source(
-                    canvas, canvas_w, state.raw,
-                    state.width, state.height, state.x, state.y,
-                )
-            else:
-                composite_over(
-                    canvas, canvas_w, state.raw,
-                    state.width, state.height, state.x, state.y,
-                )
+            # 逐行反滤波/合成已在 feed/_pump_rows 中完成；
+            # DISPOSE_PREVIOUS 的底图已在该帧 fcTL 到达时（渲染前）落盘暂存。
 
             raw_sha = hashlib.sha256(canvas).hexdigest()
             frame_name = f"frame_{state.index:04d}.png"
             thumb_name = f"thumb_{state.index:04d}.png"
             frame_path = frames_dir / frame_name
             thumb_path = thumbs_dir / thumb_name
+            # 出图耗时：整幅还原帧 PNG + 缩略图 PNG 的流式编码/写盘时间
+            out_t0 = time.monotonic()
             png_bytes = write_rgba_png(frame_path, canvas_w, canvas_h, canvas,
                                        compress_level=6)
             thumb_rgba, tw, th = nearest_thumbnail(canvas, canvas_w, canvas_h, thumb_size)
             thumb_bytes = write_rgba_png(thumb_path, tw, th, thumb_rgba,
                                          compress_level=6)
+            output_ms = round((time.monotonic() - out_t0) * 1000.0, 3)
+            frame_timings.append(output_ms)
 
             entry = {
                 "index": state.index,
@@ -554,6 +778,7 @@ def process_apng(src_path: str | os.PathLike, job_dir: str | os.PathLike,
                 "thumb_height": th,
                 "thumb_bytes": thumb_bytes,
                 "raw_sha256": raw_sha,
+                "output_ms": output_ms,
             }
 
             # 渲染并导出的是“本帧显示画面”；随后按本帧 dispose_op 处置画布，
@@ -561,10 +786,14 @@ def process_apng(src_path: str | os.PathLike, job_dir: str | os.PathLike,
             if state.dispose_op == 1:
                 clear_region(canvas, canvas_w, state.x, state.y,
                              state.width, state.height)
-            elif state.dispose_op == 2 and state.saved_region is not None:
-                restore_region(canvas, canvas_w, state.x, state.y,
-                               state.width, state.height, state.saved_region)
-            state.saved_region = None
+            elif state.dispose_op == 2 and state.saved_path is not None:
+                # 从底图暂存按行还原（内存只过单行），读完即删并移出暂存统计
+                restore_region_from_file(
+                    canvas, canvas_w, state.x, state.y,
+                    state.width, state.height, state.saved_path,
+                )
+                scratch.remove(state.saved_path)
+                state.saved_path = None
             return entry
 
         # ---- 块循环 ----------------------------------------------------------
@@ -756,12 +985,19 @@ def process_apng(src_path: str | os.PathLike, job_dir: str | os.PathLike,
                     x=fx, y=fy, delay_num=dn, delay_den=dd,
                     dispose_op=dispose_op, blend_op=blend_op,
                 )
+                # DISPOSE_PREVIOUS：在本帧任何像素到达之前，先把矩形当前底图
+                # 按行落盘暂存（不占大块内存），出图后再按行还原。
+                if dispose_op == 2:
+                    spill = scratch_dir / f"prev_{cur.index:04d}.bin"
+                    spill_region_to_file(canvas, canvas_w, fx, fy, fw, fh, spill)
+                    cur.saved_path = spill
+                    scratch.note(spill)
+                    scratch_paths.append(spill)
                 if progress:
                     progress("decode", len(entries) + 1, ac_num_frames or 0)
                 continue
 
             if ctype == b"IDAT":
-                saw_idat = True
                 if saw_acTL and ac_num_frames is not None and ac_num_frames == 0:
                     pass  # 已在 acTL 处拒绝
                 if cur is None:
@@ -867,12 +1103,42 @@ def process_apng(src_path: str | os.PathLike, job_dir: str | os.PathLike,
         cover_excluded = False
 
     job_id = job_dir.name
+    # 正常收尾：所有 DISPOSE_PREVIOUS 底图都应已在出图后还原并删除；
+    # 兜底清掉任何残留暂存文件，再移除空的 scratch 目录（坏片则由上层整目录删除）。
+    for sp in scratch_paths:
+        try:
+            if sp.exists():
+                sp.unlink()
+                scratch.remove(sp)
+        except OSError:
+            pass
+    try:
+        scratch_dir.rmdir()
+    except OSError:
+        pass
+
+    elapsed_ms = round((time.monotonic() - started_at) * 1000.0, 3)
+    metrics = {
+        # 好片整段处理（解析+逐帧还原+逐帧出图）墙钟耗时
+        "processing_ms": elapsed_ms,
+        # 逐帧出图（整幅 PNG + 缩略图编码写盘）耗时，单位 ms
+        "frame_output_ms": frame_timings,
+        "frame_output_ms_max": max(frame_timings) if frame_timings else 0.0,
+        "frame_output_ms_avg": (
+            round(sum(frame_timings) / len(frame_timings), 3) if frame_timings else 0.0
+        ),
+        # 额外暂存峰值（原始上传、.tmp 等临时文件，不含交付用帧/缩略图 PNG）
+        "scratch_peak_bytes": scratch.peak,
+        "scratch_peak_mib": round(scratch.peak / (1024 * 1024), 3),
+        "rss_budget_mib": 160,
+    }
     manifest = {
         "schema": "apng-frame-picker/1",
         "job_id": job_id,
         "filename": original_filename,
         "source_bytes": source_size,
         "processed_at": datetime.now(timezone.utc).isoformat(),
+        "metrics": metrics,
         "canvas": {
             "width": canvas_w,
             "height": canvas_h,
@@ -896,8 +1162,11 @@ def process_apng(src_path: str | os.PathLike, job_dir: str | os.PathLike,
 
     manifest_path = job_dir / "manifest.json"
     tmp = manifest_path.with_suffix(".json.tmp")
+    scratch.note(tmp)  # 原子写清单用的临时文件计入额外暂存
     tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    scratch.note(tmp)  # 写完按实际大小刷新峰值
     os.replace(tmp, manifest_path)
+    scratch.remove(tmp)  # 临时文件已改名成交付物，退出暂存统计
     return manifest
 
 

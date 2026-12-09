@@ -3,6 +3,9 @@ __pycache__/
 *.pyc
 data/
 .selftest-data/
+.selftest-4096-data/
+.scratch/
 samples/
+samples_4k/
 .git/
 *.log

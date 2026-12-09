@@ -6,7 +6,11 @@ __pycache__/
 .pytest_cache/
 data/
 .selftest-data/
+.selftest-4096-data/
+.scratch/
 samples/
+samples_4k/
 selftest_result.json
+selftest_4096_result.json
 /tmp/
 *.log

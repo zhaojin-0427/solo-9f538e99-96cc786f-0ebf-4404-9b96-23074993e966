@@ -4,6 +4,11 @@
 按 APNG 混合/处置规则还原出来的**整幅、含透明度的 8 位 RGBA PNG**。
 服务对坏文件整片拒收并给出中文原因，且单个坏文件不会影响后续上传。
 
+> **本轮修复（上沿串色 + 4096 内存超预算）见文末「十一、本轮修复与实测」。**
+> 核心两点：① 帧矩形首行严格按 PNG 规则把 prior row 当全 0，反滤波不再混入
+> 矩形末行/上一帧像素；② 解码/合成/出图全链路改为**逐行流式**，4096² 样片
+> 服务 worker 峰值 RSS 实测 **94.7 MiB ≤ 160**。
+
 - 后端：Flask 3 + gunicorn；APNG/PNG 解析、反滤波、合成、PNG 编码全部用
   **Python 标准库**实现（`app/apng.py`），不依赖 Pillow/ImageMagick 运行。
 - 前端：原生 HTML/CSS/JS（无构建步骤、无外部 CDN），拖放上传、进度、
@@ -23,11 +28,18 @@
    - 解析 `acTL.num_frames/num_plays` 与每个 `fcTL` 的矩形、延迟、
      `dispose_op`（NONE/BACKGROUND/PREVIOUS）、`blend_op`（SOURCE/OVER）；
    - 支持 IDAT（首帧默认图）与多个 `fdAT`（含同一帧拆成多个 fdAT 块、
-     fdAT 内 4 字节序列号）；实现 PNG 全部 5 种行滤波器（None/Sub/Up/Average/Paeth）；
+     fdAT 内 4 字节序列号）；实现 PNG 全部 5 种行滤波器（None/Sub/Up/Average/Paeth），
+     **逐行流式反滤波**：每个帧矩形是独立 PNG，其首行 prior row 严格按全 0 处理，
+     绝不读取矩形外/上一帧字节（修复上沿串色，详见第十一节）；
+   - **全链路逐行流式**：`zlib.decompress(..., max_length=一行)` 限流解压，
+     边解压边反滤波边合成，进程内任意时刻只保留单行像素，整帧 raw 从不驻留内存；
    - 合成规则：SOURCE 整矩形替换（含 alpha）；OVER 标准 source-over；
-     DISPOSE_PREVIOUS 先保存矩形再在帧显示后还原；DISPOSE_BACKGROUND 清空矩形为透明；
-   - 每一帧还原结果立即编码为**整幅画布 PNG** 写入任务目录，并生成 320px 缩略图；
-     进程内不保存全部帧像素。
+     DISPOSE_PREVIOUS 先把矩形底图**按行落盘暂存**再在帧显示后按行还原（不占大块内存）；
+     DISPOSE_BACKGROUND 清空矩形为透明；
+   - 每一帧还原结果立即用**流式分块 IDAT** 编码为整幅画布 PNG 写入任务目录，
+     并生成 320px 缩略图；进程内不保存全部帧像素；
+   - manifest 记录每帧 `output_ms`（出图耗时）与任务级 `metrics.scratch_peak_bytes`
+     （额外暂存峰值字节数，不含交付用帧/缩略图 PNG）。
 3. **选帧页**：胶片条 + 主预览 + 帧号跳转 + 首尾/上下帧 + 键盘 ←/→/Home/End +
    按帧延迟自动播放；显示每帧矩形、处置、混合、延迟等参数；棋盘格背景表现透明度。
 4. **下载待机图**：任意选中帧下载 `2048×2048`（或源画布尺寸）整幅 RGBA PNG，
@@ -77,19 +89,24 @@ APNG 规范里，文件的 IDAT 默认图就是第 0 个 `fcTL` 帧（静态 PNG
 ├── requirements-test.txt       # 仅自测用（requests/Pillow/PyYAML）
 ├── generate_samples.py         # 根目录垫片：等价于 scripts/generate_samples.py
 ├── scripts/
-│   └── generate_samples.py     # 好/坏样片 + 参考哈希生成器（纯标准库）
+│   ├── generate_samples.py     # 2048 好/坏样片 + 参考哈希生成器（纯标准库）
+│   └── generate_4096_sample.py # 4096² 三帧验收样片 + 截断坏片 + 参考（纯标准库）
 ├── app/
 │   ├── __init__.py
-│   ├── apng.py                 # APNG 分块/CRC/解码/合成/PNG 编码/缩略图/manifest
+│   ├── apng.py                 # 流式分块/CRC/逐行反滤波/合成/分块IDAT编码/缩略图/manifest
 │   ├── server.py               # Flask 路由、错误处理、gunicorn 入口 app.server:app
 │   └── static/
 │       ├── index.html          # 选帧页
 │       ├── style.css
 │       └── app.js              # 上传/选帧/播放/下载交互
 ├── tests/
-│   └── selftest.py             # 端到端 + 像素比对 + RSS 自测
-├── samples/                    # 生成的样片与 manifest（gitignore，脚本可重建）
-└── selftest_result.json        # 最近一次自测结构化结果（运行自测后生成）
+│   ├── selftest.py             # 2048 端到端 + 像素比对 + RSS（35 项）
+│   ├── selftest_4096.py        # 4096 三帧 + 截断拒收 + RSS（16 项）
+│   └── test_unfilter.py        # 反滤波首行 prior=0 单元测试（守住上沿串色 bug）
+├── samples/                    # 2048 样片与 manifest（gitignore，脚本可重建）
+├── samples_4k/                 # 4096 三帧样片/截断片/参考（gitignore，脚本可重建）
+├── selftest_result.json        # 2048 自测结构化结果
+└── selftest_4096_result.json   # 4096 自测结构化结果
 ```
 
 运行期数据：`<APNG_DATA_DIR>/jobs/<job_id>/`，内含
@@ -178,18 +195,35 @@ curl -i -F "file=@samples/bad_rect.apng" http://localhost:8000/api/upload
 ```
 
 上传响应 `job` 中关键字段：`canvas`、`apng`、`cover`、`picker_frames`、
-`all_frames`、`animation_frame_count`、`cover_excluded_from_numbering`；
-每个条目自带 `urls.full / urls.thumb / urls.download`（动画帧另有
-`urls.picker / urls.picker_download`）。
+`all_frames`、`animation_frame_count`、`cover_excluded_from_numbering`、
+`metrics`（处理/出图耗时、额外暂存峰值、RSS 预算）；每个帧条目含 `output_ms`
+（该帧整幅 PNG+缩略图出图毫秒），并自带 `urls.full / urls.thumb / urls.download`
+（动画帧另有 `urls.picker / urls.picker_download`）。
 
 ---
 
 ## 六、样片脚本
 
+### 6.1 2048 主样片与坏片集
+
 ```bash
 python3 scripts/generate_samples.py [--output samples] [--frames 120] [--size 2048]
 # 根目录垫片等价：python3 generate_samples.py
 ```
+
+### 6.2 4096×4096 三帧验收样片（本轮新增）
+
+```bash
+python3 scripts/generate_4096_sample.py [--output samples_4k]
+```
+
+产出（独立空目录，与下载数据隔离）：`intro_4096_3frame.apng`（三帧好片，
+第一帧首行 Up、首末行异色；第二帧整幅 PREVIOUS；第三帧局部 OVER）、
+`intro_4096_3frame.truncated.apng`（末帧 fdAT 中段截断坏片）、
+`reference_manifest.json` 与 `reference_frame_0..2.png`（独立参考合成）。
+详见第十一节。
+
+### 6.3 2048 产物清单
 
 `--frames 120 --size 2048`（默认）产出：
 
@@ -253,17 +287,23 @@ APNG coder 仅导出默认帧，未作为合成依据。
 
 ---
 
-## 八、为什么 RSS 能稳定 ≤ 160 MiB
+## 八、为什么 RSS 能稳定 ≤ 160 MiB（4096² 也达标）
 
-- 每帧画布只有一张 `2048×2048×4 ≈ 16.8 MiB` 的 `bytearray`，全任务复用；
-- 帧矩形解压缓冲最大同为约 16.8 MiB，单帧处理完即释放；
-  `DISPOSE_PREVIOUS` 的保存区仅在该帧矩形大小（样片中均为小/中矩形）；
-- 不在内存保存 120 帧还原结果：每帧合成后立即编码 PNG 写到
-  `jobs/<jid>/frames/`，选帧/下载由 Flask `send_from_directory` 走文件发送；
+- 全任务只有**一张**画布 `bytearray`（4096² 时 ≈ 64 MiB），逐帧复用；
+- **逐行流式解压**：`decompress(..., max_length=一行)` 每次至多产出一行，
+  进程内只剩“单行重建缓冲 + 不足一行的 pending + 未喂完的压缩残字节”，
+  整帧 raw（4096² 时本会 ~67 MiB）从不驻留内存；
+- **逐行流式出图**：每行喂 zlib，IDAT 攒满 1 MiB 即 flush 成块写盘，
+  不再分配整幅 `filtered`（旧实现另占 ~67 MiB）也不攒整条压缩流；
+- `DISPOSE_PREVIOUS` 底图**按行落盘**到 `jobs/<jid>/scratch/`、还原后即删，
+  不为整幅 PREVIOUS 在内存常驻第二张 64 MiB（代价是计入磁盘“额外暂存峰值”，
+  4096 实测 64.15 MiB，已在 manifest `metrics` 记录）；
+- 不在内存保存任何帧的还原结果：每帧合成后立即写 `jobs/<jid>/frames/`，
+  选帧/下载由 Flask `send_from_directory` 走文件发送，下载本身不缓冲像素；
 - 上传用 `FileStorage.save` 分块落盘，不 `read()` 整个文件；
 - 缩略图逐像素最近邻生成（输出仅 320²），不引入 numpy/Pillow 运行时；
 - 运行镜像只装 Flask+gunicorn（无 Pillow/numpy），gunicorn 单 worker、
-  `MALLOC_ARENA_MAX=2`；实测 worker 峰值 109.2 MiB。
+  `MALLOC_ARENA_MAX=2`；实测 **4096² 三帧 worker 峰值 94.7 MiB、2048 主样片 49.4 MiB**。
 
 ---
 
@@ -306,4 +346,94 @@ APNG coder 仅导出默认帧，未作为合成依据。
   `selftest_result.json`（自测结果）。
 
 自测复现：`.venv/bin/python tests/selftest.py`（应输出 `35/35 通过`、
-`峰值 RSS 约 109 MiB`；最近一次结果见 `selftest_result.json`）。
+`峰值 RSS 约 49 MiB`；最近一次结果见 `selftest_result.json`）。
+
+---
+
+## 十一、本轮修复与实测（上沿串色 + 4096 内存超预算）
+
+### 11.1 修复了什么
+
+1. **上沿串色（反滤波首行 prior 用错）**
+   - 旧实现把每个帧矩形的滤波数据当成一整段，首行遇到 Up/Average/Paeth 时
+     用 `(r-1)*stride` 取“上一行”——首行该下标为负，Python 负索引会读到本矩形
+     **之前**的字节：可能是上一帧的末行像素或矩形外残留，导致首行被污染串色。
+   - 修复：每个帧矩形按独立 PNG 处理，**首行 prior row 一律视为全 0**
+     （`unfilter_row_typed(..., prev_row=None)`）；非首行的 prior 才是本矩形内的
+     上一重建行。Sub 只用本行左邻，天然不受影响。新增 `tests/test_unfilter.py`
+     在缓冲前后塞入脏字节做 800+ 组参考校验，并验证该测试能抓住旧 bug。
+
+2. **4096×4096 选帧超 160 MiB（全链路逐行流式化）**
+   - 旧路径会同时驻留：64 MiB 画布 + 整帧解压 `raw`（~67 MiB）+ PNG 编码的整幅
+     `filtered`（~67 MiB）+ 整条压缩流，峰值轻松突破 160 MiB。
+   - 修复后改为**逐行流式**：
+     - 解压 `zlib.decompressobj.decompress(data, max_length=row_stride)`，每次至多
+       产出一行，未消费压缩字节经 `unconsumed_tail` 回灌，整帧 raw 从不落地；
+     - 凑齐一行即反滤波并按 SOURCE/OVER 单行合成到唯一画布；
+     - 出图用 `write_rgba_png` 逐行喂 zlib、攒满 1 MiB 就 flush 成一个 IDAT 块
+       （多 IDAT 是合法 PNG，已用 Pillow 严格解码逐像素核对）；
+     - `DISPOSE_PREVIOUS` 的底图改为**按行落盘到 `jobs/<jid>/scratch/`**，
+       出图后按行读回还原、读完即删，不再为整幅 PREVIOUS 常驻 64 MiB 内存。
+
+3. **PREVIOUS 语义校正**：底图在该帧 fcTL 到达（任何像素写入）**之前**保存，
+   保证“标记 PREVIOUS 的帧照常出图，下一帧在还原后的底图上合成”。
+
+### 11.2 新增 4096 三帧验收样片脚本
+
+`scripts/generate_4096_sample.py`（纯标准库，输出到独立空目录 `samples_4k/`）：
+
+- 画布 **4096×4096、非隔行 8 位 RGBA、共 3 帧**；
+- **第一帧**：上/中/下三段纯色（首行红、末行蓝，颜色不同），**首行滤波器用 Up(2)**，
+  直接钉死首行 prior=0 规则；
+- **第二帧**：整幅琥珀覆盖，`dispose=PREVIOUS + SOURCE`（含 Up/Sub/Average 滤波器）；
+- **第三帧**：只画一个 1280×960 局部矩形，半透明 `blend=OVER`（首行 Up、次行 Paeth），
+  必须落在第二帧出图后**还原回的第一帧底图**上；
+- 同时产出末帧 **fdAT 数据块中段截断**的坏片 `*.truncated.apng`、三帧独立参考
+  合成哈希 `reference_manifest.json` 与参考 PNG；脚本自身逐行生成/压缩/合成，
+  峰值 RSS 约 208 MiB（离线工具，不受服务 160 MiB 预算约束）。
+
+```bash
+.venv/bin/python scripts/generate_4096_sample.py --output samples_4k
+```
+
+### 11.3 实测结果（gunicorn `-k gthread -w 1 --threads 4`，与 Docker CMD 一致）
+
+**4096 三帧验收 `tests/selftest_4096.py`：16/16 通过**（结果 `selftest_4096_result.json`）：
+
+| 项目 | 实测 |
+|---|---|
+| 好片上传解析（3 帧、4096²） | HTTP 200，服务端处理约 **9.4–10.1 s** |
+| 三帧下载图逐帧 RGBA | 与独立参考合成 SHA-256 **全部一致**（Pillow 解码逐像素） |
+| 第一帧首行 Up | 首行 `[200,32,40,255]` 红、末行 `[24,64,210,255]` 蓝，**无串色** |
+| 第二帧 PREVIOUS | 照常出图为整幅琥珀；第三帧矩形内为 OVER 结果、矩形外回退第一帧底图 |
+| 按原编号 1..3 来回 picker 预览/下载 | 序列 `1→3→2→3→1` 全部 200 且像素正确，下载带 `attachment` |
+| 逐帧出图耗时 `output_ms` | 约 298–332 ms/帧，均值约 312 ms（manifest 内可查） |
+| 额外暂存峰值 `scratch_peak_bytes` | **67,267,285 B ≈ 64.15 MiB**（PREVIOUS 整幅底图落盘，出图后即删） |
+| 末帧 fdAT 截断副本 | HTTP **422 TRUNCATED**，中文含“截断”；**不留新任务目录、无 scratch/.bin/.tmp 残留** |
+| 坏片后已收好片 | 仍可正常下载三帧 PNG |
+| **服务 worker 峰值 RSS（收片+下载全程）** | **VmHWM 94.7 MiB ≤ 160**（`/api/runtime` 自报 94.7），余量约 65 MiB |
+
+**回归 `tests/selftest.py`：35/35 通过**；同一 2048²×121 帧主样片的 worker 峰值 RSS
+由修复前约 109 MiB 降到 **49.4 MiB**。反滤波单元测试 `tests/test_unfilter.py`
+全过，并确认注入旧负索引逻辑时测试会失败（即测试确实守住该 bug）。
+
+### 11.4 复现命令
+
+```bash
+.venv/bin/python tests/test_unfilter.py     # 反滤波首行规则单元测试
+.venv/bin/python tests/selftest_4096.py     # 4096 三帧 + 截断 + RSS（16 项）
+.venv/bin/python tests/selftest.py          # 2048 全套回归（35 项）
+```
+
+### 11.5 待补项（沿用并更新）
+
+1. 本沙箱仍无 Docker CLI/daemon，未能本机实跑 `docker compose up --build`；
+   已用与 Dockerfile **完全相同**的 gunicorn 参数完成全链路自测，交付到带 Docker
+   的机器后建议先 `docker compose up --build` 复验健康检查（镜像仅用官方
+   `python:3.11-slim` + PyPI 依赖，Dockerfile 已 `COPY scripts/ tests/`，新脚本随镜像交付）。
+2. 输入仍严格限定非隔行 8 位 RGBA；其余位深/颜色类型/Adam7 明确拒收。
+3. 上传解析为同步处理（4096 三帧约 10 s），gunicorn timeout 600 s、前端 XHR 10 分钟；
+   如需更大批量可改“后台任务 + 状态轮询”。
+4. 离线生成器 `generate_4096_sample.py` 因需保留参考合成画布，峰值约 208 MiB，
+   仅在生成样片时运行，不进入服务进程；服务热路径峰值以 94.7 MiB 为准。
+5. 无浏览器二进制，前端经 `node --check` 与 API 全流程联调，未做真实浏览器点击自动化。
